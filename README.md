@@ -1,12 +1,18 @@
 # PD Pixel Worlds
 
-**Pixel-art places for your agents to inhabit.** A Hermes Desktop plugin with live-selectable realms, a shared agent-state engine, and a clean display for everyday use.
+**Give your agents a place to work.** Watch the crew move between the bridge and engineering, or turn the team into kittens at a café. See who’s busy and who needs your attention without opening every chat.
 
 ![Office Space, Kitten Café and a split Bridge–Engineering feature graphic, using demonstration agents](docs/images/starter-realms.png)
 
-**Public alpha · v0.3.1** · **[Browse & download realms](realms/README.md)** · [Get the plugin](https://github.com/cygnostik/pd-pixel-worlds/releases) · [Create a realm](docs/realms.md) · [Submit a realm](https://github.com/cygnostik/pd-pixel-worlds/issues/new?template=realm-submission.yml)
+**Public alpha · v0.3.2** · **[Browse & download realms](realms/README.md)** · [Get the plugin](https://github.com/cygnostik/pd-pixel-worlds/releases) · [Create a realm](docs/realms.md) · [Submit a realm](https://github.com/cygnostik/pd-pixel-worlds/issues/new?template=realm-submission.yml)
 
 [![Checks](https://github.com/cygnostik/pd-pixel-worlds/actions/workflows/ci.yml/badge.svg)](https://github.com/cygnostik/pd-pixel-worlds/actions/workflows/ci.yml) · [Install](#install-in-hermes-desktop) · [Use it](#use-it) · [Create a realm](#create-and-share-realms) · [MIT](LICENSE)
+
+### Changes in v0.3.2
+
+Live activity follows the gateway profile when you switch focus. Replayed events no longer restart completed work, and a recovered tool call can show progress again. Library updates preserve saved realms when a restore is incomplete.
+
+The standalone installer now verifies the new bundle before activating it. A failed copy or verification leaves the current installation untouched.
 
 ## Three starter realms
 

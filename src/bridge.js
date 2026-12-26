@@ -5,9 +5,6 @@ const text = value => typeof value === 'string' ? value : '';
 const LEGACY_SOURCE = 'legacy-primary';
 const ownerKey = r => JSON.stringify([r.connectionId,r.profile]);
 const token = value => typeof value === 'string' && value.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(value);
-// Runtime deliberately coalesces unsequenced streaming frames with identical
-// metadata. Their arrival may renew an EXISTING lease without a UI publication.
-const streaming = new Set(['message.delta','message.interim','reasoning.delta','reasoning.available','thinking.delta','subagent.thinking','subagent.progress']);
 
 export function connectHermes(host, runtime, { now = Date.now, setTimeout: arm = globalThis.setTimeout, clearTimeout: cancel = globalThis.clearTimeout, leaseMs = 45_000 } = {}) {
   if (!Number.isFinite(leaseMs) || leaseMs <= 0 || leaseMs > 45_000) throw new RangeError('leaseMs must be > 0 and <= 45000');
@@ -19,7 +16,10 @@ export function connectHermes(host, runtime, { now = Date.now, setTimeout: arm =
     let activeId;
     try { activeId = host?.activeConnectionId?.(); } catch { /* Older hosts may not expose this door. */ }
     const status = text(get('gateway')) || 'unknown';
-    return { connectionId: text(activeId) || text(get('connectionId')) || LEGACY_SOURCE, profile: text(get('profile')), status: status === 'connected' ? 'open' : status };
+    // Modern Desktop's profile follows the focused tile, even on a different
+    // backend. Only gatewayProfile describes the inspected socket.
+    const profile = text(get(typeof state.gatewayProfile?.get === 'function' ? 'gatewayProfile' : 'profile'));
+    return { connectionId: text(activeId) || text(get('connectionId')) || LEGACY_SOURCE, profile, status: status === 'connected' ? 'open' : status };
   };
   const sameRoute = (a,b) => a && b && a.connectionId === b.connectionId && a.profile === b.profile;
   const connection = (r, status = r.status) => runtime.setConnection({ id:r.connectionId, profile:r.profile, status, name:r.connectionId === LEGACY_SOURCE ? 'Legacy primary (source unqualified)' : r.connectionId });
@@ -64,7 +64,7 @@ export function connectHermes(host, runtime, { now = Date.now, setTimeout: arm =
     }).catch(() => { /* Friendly-name discovery is optional, not activity or a connection failure. */ });
   }
   function readFocus() {
-    const sid = text(get('focusedSessionId') ?? get('activeSessionId'));
+    const sid = text(get(typeof state.focusedSessionId?.get === 'function' ? 'focusedSessionId' : 'activeSessionId'));
     if (!sid) return null; // A draft is not an executing entity.
     let owner;
     if (state.focusedSessionOwner?.get) {
@@ -72,7 +72,7 @@ export function connectHermes(host, runtime, { now = Date.now, setTimeout: arm =
       if (!owner || !token(owner.connectionId) || !token(owner.profile)) return null;
     } else {
       // Compatibility ladder cannot establish ownership of a foreign-profile tile.
-      const profile = text(get('focusedSessionProfile')) || route?.profile;
+      const profile = text(get('focusedSessionProfile')) || text(get('profile')) || route?.profile;
       if (!route || profile !== route.profile) return null;
       owner = {connectionId:route.connectionId,profile};
     }
@@ -113,7 +113,7 @@ export function connectHermes(host, runtime, { now = Date.now, setTimeout: arm =
     queued = true;
     queueMicrotask(() => { queued = false; sync(); });
   }
-  for (const name of ['connectionId','profile','gateway','focusedSessionOwner','focusedSessionId','activeSessionId','focusedStoredSessionId','focusedSessionProfile','busy']) {
+  for (const name of ['connectionId','profile','gatewayProfile','gateway','focusedSessionOwner','focusedSessionId','activeSessionId','focusedStoredSessionId','focusedSessionProfile','busy']) {
     const atom = state[name];
     try {
       const off = typeof atom?.listen === 'function' ? atom.listen(schedule) : typeof atom?.subscribe === 'function' ? atom.subscribe(schedule) : null;
@@ -125,7 +125,7 @@ export function connectHermes(host, runtime, { now = Date.now, setTimeout: arm =
       const off = host.onEvent('*', event => {
         if (disposed) return;
         sync();
-        if (!event || typeof event !== 'object' || Array.isArray(event)) return;
+        if (!event || typeof event !== 'object' || Array.isArray(event) || event.replayed === true) return;
         // Null/missing tags are legacy ACTIVE-route only. Empty, non-string,
         // control-character or contradictory aliases never fall back silently.
         for (const field of ['connectionId','connection_id','profile']) if (event[field] != null && !token(event[field])) return;
@@ -147,10 +147,7 @@ export function connectHermes(host, runtime, { now = Date.now, setTimeout: arm =
         // No focused-session fallback: the SDK tap precedes core routing.
         if (!token(event.session_id)) return;
         const accepted = runtime.ingest(event, {...owner, observedLease:!active});
-        if (!active) {
-          const unsequencedFrame = event.seq == null && streaming.has(event.type) && (!event.type.startsWith('subagent.') || token(event.payload?.subagent_id) || token(event.payload?.child_session_id));
-          if (accepted || (leases.has(ownerKey(owner)) && unsequencedFrame)) renew(owner);
-        }
+        if (!active && accepted) renew(owner);
       });
       if (typeof off === 'function') disposers.push(off);
     } catch { /* Unsupported event tap degrades to owned focused state. */ }

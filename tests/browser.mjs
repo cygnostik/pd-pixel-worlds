@@ -66,6 +66,36 @@ try{
  const listeners=await page.evaluate(()=>window.__pixelWorldsPreview.host.listenerCount());assert.ok(listeners>0);
  await page.evaluate(()=>window.__pixelWorldsPreview.unmount());await page.waitForTimeout(100);assert.equal(await page.evaluate(()=>window.__pixelWorldsPreview.host.listenerCount()),0);
  await page.evaluate(()=>window.__pixelWorldsPreview.mount());await page.waitForTimeout(100);assert.equal(await page.evaluate(()=>window.__pixelWorldsPreview.host.listenerCount()),listeners);ok('Unload/re-enable removes and restores exactly one event bridge');
+ await page.evaluate(()=>{
+  const host=window.__pixelWorldsPreview.host;
+  window.routeLookups=[];
+  host.profileRoutes=connectionId=>{
+   window.routeLookups.push(connectionId);
+   return [{connectionId:'local',mode:'local',profile:'default',targetProfile:'default'}];
+  };
+  host.state.gateway.set('connected');
+  host.state.focusedSessionId.set('native'); host.state.focusedStoredSessionId.set('native-db');
+ });
+ await page.locator('.pw-agent').first().waitFor();
+ assert.deepEqual(await page.evaluate(()=>window.routeLookups),[]);
+ await page.locator('.pw-agent').first().click();
+ const openSession=page.getByRole('button',{name:'Open actual session ↗'});
+ await openSession.click({timeout:3000});
+ assert.deepEqual(await page.evaluate(()=>window.routeLookups),['local']);
+ assert.equal(await page.evaluate(()=>window.__previewSession.id),'native-db');
+ await page.evaluate(()=>{
+  const host=window.__pixelWorldsPreview.host;
+  host.emit({type:'message.start',session_id:'other',connectionId:'remote',profile:'foreign'});
+ });
+ await page.locator('.pw-agent').nth(1).waitFor();
+ assert.deepEqual(await page.evaluate(()=>window.routeLookups),['local']);
+ await page.evaluate(()=>{
+  const host=window.__pixelWorldsPreview.host;
+  host.profileRoutes=()=>{throw Error('Route discovery unavailable');};
+  host.emit({type:'gateway.ready',payload:{replay_epoch:'new-server'}});
+ });
+ await page.locator('button:disabled',{hasText:'Open actual session'}).waitFor({timeout:3000});
+ ok('Native navigation only probes the selected owner and drops stale routes when discovery fails');
  assert.deepEqual(errors,[]);ok('No uncaught browser errors');
  await writeFile(new URL('browser-results.json',out),JSON.stringify({boundary:'Real plugin registration and React UI; browser-only Button and SDK fixtures; no live backend execution.',checks,errors},null,2));
 }finally{await browser.close();await server?.close();}

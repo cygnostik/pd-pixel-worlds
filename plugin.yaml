@@ -1,7 +1,7 @@
 {
   "name": "pixel-worlds",
-  "version": "0.3.1",
-  "description": "Pixel Worlds realm viewer and PW Agents daily display for Hermes Desktop.",
+  "version": "0.3.2",
+  "description": "See who’s busy and who needs you, on a starship or in a kitten café.",
   "author": "ProDyn",
   "kind": "standalone",
   "license": "MIT",

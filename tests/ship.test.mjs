@@ -22,6 +22,18 @@ function clock(ship,seconds,mode='live',options={}){let stamp=ship.__testStamp||
 const population=(ship,mode='live')=>ship.getSnapshot().populations[mode];
 function balanced(ship,mode='live'){const p=population(ship,mode);assert.equal(Object.values(p.counts).reduce((a,b)=>a+b,0),p.total);assert.equal(new Set(p.locations.map(l=>l.id)).size,p.total);}
 
+test('disposed ship handles release both rosters and selected IDs without notifying views',()=>{
+ const ship=createShip({rooms});ship.sync(crew(12));ship.sync(crew(6),'demo');
+ ship.select('crew-0','live');ship.select('crew-1','demo');
+ const before=ship.getSnapshot();
+ let notifications=0;ship.subscribe(()=>notifications++);
+ ship.dispose();const after=ship.getSnapshot();ship.dispose();
+ assert.equal(before.populations.live.total,12);
+ assert.equal(after.populations.live.total+after.populations.demo.total,0);
+ assert.deepEqual(after.selectedIds,{live:null,demo:null});
+ assert.equal(ship.getSnapshot(),after); assert.equal(notifications,0);
+});
+
 test('ship owns presentation only: stable locations survive roster order and status sorting',()=>{
  const ship=createShip({rooms});const agents=crew(5);ship.sync(agents);const first=population(ship).locations.map(l=>[l.id,l.room]);
  ship.sync([...agents].reverse());assert.deepEqual(population(ship).locations.map(l=>[l.id,l.room]),first);

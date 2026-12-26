@@ -7,7 +7,7 @@ var str = (value) => typeof value === "string" ? value : "";
 var label = (value) => str(value).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
 var record = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
 var key = (...parts) => JSON.stringify(parts);
-var terminal = /* @__PURE__ */ new Set(["done", "error"]);
+var streaming = /* @__PURE__ */ new Set(["message.delta", "message.interim", "reasoning.delta", "reasoning.available", "thinking.delta", "subagent.thinking", "subagent.progress"]);
 var waits = /* @__PURE__ */ new Set(["clarify.request", "approval.request", "sudo.request", "secret.request", "connection.request", "vault.code.request", "vault.unlock.request", "vault.save_login.request"]);
 var waitingTools = /* @__PURE__ */ new Set(["clarify", "browser_vault_enter_code", "browser_vault_save_login", "browser_vault_unlock"]);
 var activityEvents = /* @__PURE__ */ new Set(["message.start", "message.delta", "message.interim", "message.complete", "reasoning.delta", "reasoning.available", "thinking.delta", "tool.generating", "tool.start", "tool.complete", "error", "status.update", "subagent.spawn_requested", "subagent.start", "subagent.thinking", "subagent.tool", "subagent.progress", "subagent.complete", ...waits]);
@@ -36,12 +36,18 @@ function createRuntime({ now = Date.now, eventLimit = 120 } = {}) {
   const sameScope = (a, c, p) => a.connectionId === c && a.profile === p;
   const connected = (c, p) => connections.get(scopeKey(c, p))?.status === "open";
   const nameFor = (a) => a.kind === "subagent" ? `Worker \xB7 ${(a.subagentId || a.storedSessionId).slice(-8)}` : profiles.get(scopeKey(a.connectionId, a.profile)) || a.profile || `Session \xB7 ${a.sessionId.slice(-8)}`;
+  function edit(row) {
+    if (!Object.isFrozen(row)) return row;
+    const next = { ...row };
+    agents.set(row.id, next);
+    return next;
+  }
   function publish() {
     revision += 1;
     snapshot = Object.freeze({
-      agents: Object.freeze([...agents.values()].sort((a, b) => a.slot - b.slot).map((a) => Object.freeze({ ...a }))),
-      connections: Object.freeze([...connections.values()].map((c) => Object.freeze({ ...c }))),
-      events: Object.freeze(events.map((e) => Object.freeze({ ...e }))),
+      agents: Object.freeze([...agents.values()].sort((a, b) => a.slot - b.slot).map(Object.freeze)),
+      connections: Object.freeze([...connections.values()].map(Object.freeze)),
+      events: Object.freeze(events.map(Object.freeze)),
       revision
     });
     for (const listener of [...subscribers]) {
@@ -75,22 +81,51 @@ function createRuntime({ now = Date.now, eventLimit = 120 } = {}) {
     agents.set(id, a);
     return a;
   }
+  function mergeWorker(worker, prior) {
+    worker.slot = Math.min(worker.slot, prior.slot);
+    if (!worker.terminal && (prior.terminal || prior.status === "waiting" || worker.status === "unknown")) {
+      for (const field of ["terminal", "status", "activity", "detail", "tool", "toolId", "waitingToolId", "verified", "lastSeen"]) worker[field] = prior[field];
+    }
+    if (prior.attention === "error" || !worker.attention) worker.attention = prior.attention;
+    if (prior.kind === "session") worker.runtimeSessionId = prior.sessionId;
+    else {
+      worker.runtimeSessionId ||= prior.runtimeSessionId;
+      worker.parentSubagentId ||= prior.parentSubagentId;
+      worker.delegationId ||= prior.delegationId;
+    }
+    for (const [alias, target] of aliases) if (target === prior.id) aliases.set(alias, worker.id);
+    aliases.set(prior.id, worker.id);
+    for (const row of agents.values()) if (row.parentId === prior.id) edit(row).parentId = worker.id;
+    events = events.map((e) => e.agentId === prior.id ? { ...e, agentId: worker.id } : e);
+    for (const token2 of toolEvents) {
+      const [agentId, type, toolId] = JSON.parse(token2);
+      if (agentId === prior.id) {
+        toolEvents.delete(token2);
+        toolEvents.add(key(worker.id, type, toolId));
+      }
+    }
+    fingerprints.delete(prior.id);
+    agents.delete(prior.id);
+  }
   function session(c, p, sid, stored = "") {
     const id = sessionKey(c, p, sid);
     let a = agents.get(aliases.get(id) || id);
     const child = stored && [...agents.values()].find((row) => sameScope(row, c, p) && row.kind === "subagent" && row.storedSessionId === stored);
     if (child && a !== child) {
-      if (a) {
-        child.slot = Math.min(a.slot, child.slot);
-        if (a.attention === "error") child.attention = "error";
-        agents.delete(a.id);
-      }
-      aliases.set(id, child.id);
-      a = child;
+      const worker = edit(child);
+      if (a) mergeWorker(worker, a);
+      aliases.set(id, worker.id);
+      a = worker;
     }
     if (!a) a = make(id, c, p, sid);
-    if (stored) a.storedSessionId = stored;
-    if (a.kind === "subagent") a.runtimeSessionId = sid;
+    if (stored && stored !== a.storedSessionId) {
+      a = edit(a);
+      a.storedSessionId = stored;
+    }
+    if (a.kind === "subagent" && a.runtimeSessionId !== sid) {
+      a = edit(a);
+      a.runtimeSessionId = sid;
+    }
     return a;
   }
   function setState(a, status, activity, detail, tool = "") {
@@ -98,17 +133,31 @@ function createRuntime({ now = Date.now, eventLimit = 120 } = {}) {
     a.activity = activity;
     a.detail = detail;
     a.tool = tool;
+    if (status !== "active" && status !== "waiting") {
+      a.toolId = "";
+      a.waitingToolId = "";
+    }
     if (status === "error") a.attention = "error";
     else if (status === "waiting" && !a.attention) a.attention = "waiting";
   }
-  function invalidate(c, p) {
-    for (const a of agents.values()) if (sameScope(a, c, p)) {
+  function invalidate(c, p, sid = "", resetTools = false) {
+    let changed = false;
+    const affected = /* @__PURE__ */ new Set();
+    for (const row of agents.values()) if (sameScope(row, c, p) && (!sid || row.sessionId === sid || row.runtimeSessionId === sid)) {
+      const a = edit(row);
+      if (resetTools) affected.add(a.id);
+      changed ||= a.verified;
       a.verified = false;
       fingerprints.delete(a.id);
       if (a.status === "active" || a.status === "waiting" || a.status === "idle") {
         setState(a, "unknown", "unknown", "Stream unavailable; activity unverified");
+        changed = true;
       }
     }
+    if (resetTools) {
+      for (const token2 of toolEvents) if (affected.has(JSON.parse(token2)[0])) toolEvents.delete(token2);
+    }
+    return changed;
   }
   function setConnection(input) {
     if (disposed) return false;
@@ -125,11 +174,7 @@ function createRuntime({ now = Date.now, eventLimit = 120 } = {}) {
         const [source, profile] = JSON.parse(sid);
         if (source === c && profile === p) sequences.delete(sid);
       }
-      for (const token2 of toolEvents) {
-        const [, source, profile] = JSON.parse(JSON.parse(token2)[0]);
-        if (source === c && profile === p) toolEvents.delete(token2);
-      }
-      invalidate(c, p);
+      invalidate(c, p, "", true);
     }
     connections.set(id, next);
     if (status !== "open" && status !== "observed") invalidate(c, p);
@@ -147,7 +192,7 @@ function createRuntime({ now = Date.now, eventLimit = 120 } = {}) {
     for (const a of agents.values()) if (a.connectionId === c) {
       const name = nameFor(a);
       if (name !== a.name) {
-        a.name = name;
+        edit(a).name = name;
         changed = true;
       }
     }
@@ -158,23 +203,55 @@ function createRuntime({ now = Date.now, eventLimit = 120 } = {}) {
     if (disposed) return false;
     const c = str(input?.connectionId), p = str(input?.profile), sid = str(input?.sessionId);
     if (!c || !p || !sid) return false;
-    const before = JSON.stringify([...agents.values()]);
-    const a = session(c, p, sid, str(input.storedSessionId));
+    const id = sessionKey(c, p, sid);
+    const before = JSON.stringify(agents.get(aliases.get(id) || id));
+    let a = session(c, p, sid, str(input.storedSessionId));
     const freshTurn = input.busy === true && input.newTurn === true && a.kind === "session";
-    if (connected(c, p) && typeof input.busy === "boolean" && (freshTurn || !a.terminal && !terminal.has(a.status) && a.status !== "waiting")) {
+    if (connected(c, p) && typeof input.busy === "boolean" && (freshTurn || !a.terminal && a.status !== "waiting")) {
+      a = edit(a);
       if (freshTurn) {
         a.terminal = false;
+        a.toolId = "";
+        a.waitingToolId = "";
         fingerprints.delete(a.id);
       }
       a.verified = true;
       setState(a, input.busy ? "active" : "idle", input.busy ? "thinking" : "idle", input.busy ? "Working (host state)" : "No turn in progress");
     }
-    if (before === JSON.stringify([...agents.values()])) return false;
+    if (before === JSON.stringify(a)) return false;
     publish();
     return true;
   }
+  function acceptSequence(c, p, sid, event, payload) {
+    const gap = event.type === "session.replay_gap";
+    const epoch = str(gap ? payload.replay_epoch : event.replay_epoch);
+    const seq = gap ? payload.latest_seq : event.seq;
+    const numbered = Number.isSafeInteger(seq) && seq >= 0;
+    if (!gap && !epoch && !numbered) return true;
+    const streamKey = key(c, p, sid);
+    let cursor = sequences.get(streamKey);
+    if (!cursor) {
+      const id = sessionKey(c, p, sid);
+      if (gap && !agents.has(aliases.get(id) || id)) return false;
+      cursor = { epoch, last: -1, previous: "" };
+      sequences.set(streamKey, cursor);
+    }
+    if (epoch && epoch === cursor.previous) return false;
+    const rotated = Boolean(epoch && cursor.epoch && epoch !== cursor.epoch);
+    if (rotated) {
+      cursor.previous = cursor.epoch;
+      cursor.last = -1;
+    }
+    if (epoch) cursor.epoch = epoch;
+    if (numbered) {
+      if (seq < cursor.last || !gap && seq === cursor.last) return false;
+      cursor.last = seq;
+    }
+    if ((gap || rotated) && invalidate(c, p, sid, rotated)) publish();
+    return !gap;
+  }
   function ingest(event, context = {}) {
-    if (disposed || !activityEvents.has(event?.type)) return false;
+    if (disposed || event?.replayed === true || !activityEvents.has(event?.type) && event?.type !== "session.replay_gap") return false;
     const type = event.type, payload = record(event.payload);
     if (type === "status.update" && payload.kind !== "compacting") return false;
     const c = str(event.connectionId) || str(context.connectionId), p = str(event.profile) || str(context.profile), sid = str(event.session_id);
@@ -185,36 +262,19 @@ function createRuntime({ now = Date.now, eventLimit = 120 } = {}) {
     const sub = type.startsWith("subagent.");
     const childId = str(payload.subagent_id) || str(payload.child_session_id);
     if (sub && !childId) return false;
-    const streamKey = key(c, p, sid), seq = event.seq;
-    if (Number.isSafeInteger(seq) && seq >= 0) {
-      if (seq <= (sequences.get(streamKey) ?? -1)) return false;
-      sequences.set(streamKey, seq);
-    }
-    let a;
+    if (!acceptSequence(c, p, sid, event, payload)) return false;
+    const seq = event.seq;
+    let a, joined = false;
     if (sub) {
       const root = session(c, p, sid);
       const id = childKey(c, p, sid, childId);
       a = agents.get(aliases.get(id) || id);
       const stored = str(payload.child_session_id);
-      const existing = stored && [...agents.values()].find((row) => sameScope(row, c, p) && row.storedSessionId === stored && row.id !== (a?.id || id));
+      const existing = stored && [...agents.values()].find((row) => sameScope(row, c, p) && row.storedSessionId === stored && row !== root && row !== a);
       if (!a) a = make(id, c, p, sid, { kind: "subagent", subagentId: childId, parentSessionId: sid });
-      if (existing) {
-        a.slot = Math.min(a.slot, existing.slot);
-        if (existing.attention === "error") a.attention = "error";
-        if (existing.terminal && !a.terminal) {
-          for (const field of ["terminal", "status", "activity", "detail", "tool", "attention"]) a[field] = existing[field];
-        }
-        if (existing.kind === "session") a.runtimeSessionId = existing.sessionId;
-        else {
-          a.parentId = existing.parentId;
-          a.parentSubagentId = existing.parentSubagentId;
-        }
-        for (const [alias, target] of aliases) if (target === existing.id) aliases.set(alias, a.id);
-        aliases.set(existing.id, a.id);
-        for (const row of agents.values()) if (row.parentId === existing.id) row.parentId = a.id;
-        events = events.map((e) => e.agentId === existing.id ? { ...e, agentId: a.id } : e);
-        agents.delete(existing.id);
-      }
+      else a = edit(a);
+      joined = Boolean(existing || stored && a.storedSessionId !== stored);
+      if (existing) mergeWorker(a, existing);
       a.storedSessionId = stored || a.storedSessionId;
       a.delegationId = str(payload.delegation_id) || a.delegationId || "";
       const parent = str(payload.parent_id) || a.parentSubagentId;
@@ -222,31 +282,36 @@ function createRuntime({ now = Date.now, eventLimit = 120 } = {}) {
       a.parentId = aliases.get(parentKey) || parentKey;
       a.parentSubagentId = parent || null;
     } else a = session(c, p, sid);
-    const fingerprint = key(type, str(payload.name), str(payload.tool_name), str(payload.tool_id), str(payload.status), str(payload.request_id));
-    if (!Number.isSafeInteger(seq) && fingerprints.get(a.id) === fingerprint) return false;
-    fingerprints.set(a.id, fingerprint);
-    const toolToken = payload.tool_id && key(a.id, type, payload.tool_id);
-    if (toolToken && toolEvents.has(toolToken)) return false;
-    if (toolToken) {
-      toolEvents.add(toolToken);
-      if (toolEvents.size > 4096) toolEvents.delete(toolEvents.values().next().value);
-    }
+    const reject = () => {
+      if (joined) publish();
+      return false;
+    };
     const start = type === "message.start" || type === "subagent.start";
     const complete = type === "message.complete" || type === "subagent.complete";
-    if ((a.terminal || terminal.has(a.status)) && !complete && type !== "error" && !(start && a.kind === "session")) return false;
+    if (a.terminal && !complete && type !== "error" && !(start && a.kind === "session")) return reject();
+    if (a.kind === "subagent" && a.status === "waiting" && (start || type === "subagent.spawn_requested")) return reject();
+    const fingerprint = key(type, str(payload.name), str(payload.tool_name), str(payload.tool_id), str(payload.status), str(payload.request_id));
+    if (!Number.isSafeInteger(seq) && fingerprints.get(a.id) === fingerprint) {
+      if (joined) publish();
+      return seq == null && a.verified && streaming.has(type);
+    }
+    const toolToken = payload.tool_id && key(a.id, type, payload.tool_id);
+    if (toolToken && toolEvents.has(toolToken)) return reject();
+    a = edit(a);
     if (start) {
-      if (a.kind === "subagent" && a.terminal) return false;
+      a.toolId = "";
+      a.waitingToolId = "";
       a.terminal = false;
       setState(a, "active", "thinking", sub ? "Delegated worker started" : "Turn started");
     } else if (type === "subagent.spawn_requested") {
-      if (a.status === "active" || a.terminal) return false;
+      if (a.status === "active" || a.terminal) return reject();
       setState(a, "unknown", "queued", "Spawn requested; not yet running");
     } else if (complete) {
       const outcome = str(payload.status);
       const failed = Boolean(payload.error) || ["error", "failed", "timeout"].includes(outcome);
       const success = sub ? outcome === "completed" : outcome === "complete";
-      if (a.terminal && a.status === "error" && !failed) return false;
-      if (a.terminal && a.status === "done" && !success && !failed) return false;
+      if (a.terminal && a.status === "error" && !failed) return reject();
+      if (a.terminal && a.status === "done" && !success && !failed) return reject();
       a.terminal = true;
       setState(a, failed ? "error" : success ? "done" : "unknown", failed ? "error" : success ? "celebrate" : "unknown", failed ? "Turn failed" : success ? "Turn complete \u2014 not project validation" : outcome === "interrupted" ? "Turn interrupted" : "Turn ended; outcome unverified");
     } else if (type === "error") {
@@ -262,6 +327,7 @@ function createRuntime({ now = Date.now, eventLimit = 120 } = {}) {
       else if (a.status !== "waiting" || a.waitingToolId && a.waitingToolId === str(payload.tool_id)) {
         setState(a, "active", "thinking", "Tool completed");
         a.waitingToolId = "";
+        if (a.toolId === str(payload.tool_id)) a.toolId = "";
       }
     } else if (type === "tool.start" || type === "tool.generating" || type === "subagent.tool") {
       if (a.status !== "waiting") {
@@ -274,6 +340,11 @@ function createRuntime({ now = Date.now, eventLimit = 120 } = {}) {
       const activity = type === "status.update" ? "planning" : type.startsWith("message.") ? "writing" : "thinking";
       setState(a, "active", activity, type === "status.update" ? "Compacting context" : activity === "writing" ? "Streaming response" : "Reasoning");
     }
+    fingerprints.set(a.id, fingerprint);
+    if (toolToken) {
+      toolEvents.add(toolToken);
+      if (toolEvents.size > 4096) toolEvents.delete(toolEvents.values().next().value);
+    }
     a.verified = true;
     a.lastSeen = now();
     if (observedLease) setConnection({ id: c, profile: p, status: "observed" });
@@ -283,6 +354,14 @@ function createRuntime({ now = Date.now, eventLimit = 120 } = {}) {
     return true;
   }
   let eventNumber = 0;
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    subscribers.clear();
+    for (const cache of [agents, connections, profiles, aliases, sequences, fingerprints, toolEvents]) cache.clear();
+    events = [];
+    publish();
+  }
   return {
     getSnapshot: () => snapshot,
     subscribe(listener) {
@@ -298,20 +377,12 @@ function createRuntime({ now = Date.now, eventLimit = 120 } = {}) {
     acknowledge(id) {
       const a = agents.get(id);
       if (disposed || !a?.attention) return false;
-      a.attention = null;
+      edit(a).attention = null;
       publish();
       return true;
     },
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      subscribers.clear();
-    },
-    destroy() {
-      if (disposed) return;
-      disposed = true;
-      subscribers.clear();
-    }
+    dispose,
+    destroy: dispose
   };
 }
 
@@ -320,7 +391,6 @@ var text = (value) => typeof value === "string" ? value : "";
 var LEGACY_SOURCE = "legacy-primary";
 var ownerKey = (r) => JSON.stringify([r.connectionId, r.profile]);
 var token = (value) => typeof value === "string" && value.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(value);
-var streaming = /* @__PURE__ */ new Set(["message.delta", "message.interim", "reasoning.delta", "reasoning.available", "thinking.delta", "subagent.thinking", "subagent.progress"]);
 function connectHermes(host2, runtime, { now = Date.now, setTimeout: arm = globalThis.setTimeout, clearTimeout: cancel = globalThis.clearTimeout, leaseMs = 45e3 } = {}) {
   if (!Number.isFinite(leaseMs) || leaseMs <= 0 || leaseMs > 45e3) throw new RangeError("leaseMs must be > 0 and <= 45000");
   const state = host2?.state || {}, disposers = [], leases = /* @__PURE__ */ new Map();
@@ -340,7 +410,8 @@ function connectHermes(host2, runtime, { now = Date.now, setTimeout: arm = globa
     } catch {
     }
     const status = text(get("gateway")) || "unknown";
-    return { connectionId: text(activeId) || text(get("connectionId")) || LEGACY_SOURCE, profile: text(get("profile")), status: status === "connected" ? "open" : status };
+    const profile = text(get(typeof state.gatewayProfile?.get === "function" ? "gatewayProfile" : "profile"));
+    return { connectionId: text(activeId) || text(get("connectionId")) || LEGACY_SOURCE, profile, status: status === "connected" ? "open" : status };
   };
   const sameRoute = (a, b) => a && b && a.connectionId === b.connectionId && a.profile === b.profile;
   const connection = (r, status = r.status) => runtime.setConnection({ id: r.connectionId, profile: r.profile, status, name: r.connectionId === LEGACY_SOURCE ? "Legacy primary (source unqualified)" : r.connectionId });
@@ -391,14 +462,14 @@ function connectHermes(host2, runtime, { now = Date.now, setTimeout: arm = globa
     });
   }
   function readFocus() {
-    const sid = text(get("focusedSessionId") ?? get("activeSessionId"));
+    const sid = text(get(typeof state.focusedSessionId?.get === "function" ? "focusedSessionId" : "activeSessionId"));
     if (!sid) return null;
     let owner;
     if (state.focusedSessionOwner?.get) {
       owner = get("focusedSessionOwner");
       if (!owner || !token(owner.connectionId) || !token(owner.profile)) return null;
     } else {
-      const profile = text(get("focusedSessionProfile")) || route?.profile;
+      const profile = text(get("focusedSessionProfile")) || text(get("profile")) || route?.profile;
       if (!route || profile !== route.profile) return null;
       owner = { connectionId: route.connectionId, profile };
     }
@@ -447,7 +518,7 @@ function connectHermes(host2, runtime, { now = Date.now, setTimeout: arm = globa
       sync();
     });
   }
-  for (const name of ["connectionId", "profile", "gateway", "focusedSessionOwner", "focusedSessionId", "activeSessionId", "focusedStoredSessionId", "focusedSessionProfile", "busy"]) {
+  for (const name of ["connectionId", "profile", "gatewayProfile", "gateway", "focusedSessionOwner", "focusedSessionId", "activeSessionId", "focusedStoredSessionId", "focusedSessionProfile", "busy"]) {
     const atom = state[name];
     try {
       const off = typeof atom?.listen === "function" ? atom.listen(schedule) : typeof atom?.subscribe === "function" ? atom.subscribe(schedule) : null;
@@ -460,7 +531,7 @@ function connectHermes(host2, runtime, { now = Date.now, setTimeout: arm = globa
       const off = host2.onEvent("*", (event) => {
         if (disposed) return;
         sync();
-        if (!event || typeof event !== "object" || Array.isArray(event)) return;
+        if (!event || typeof event !== "object" || Array.isArray(event) || event.replayed === true) return;
         for (const field of ["connectionId", "connection_id", "profile"]) if (event[field] != null && !token(event[field])) return;
         if (event.connectionId != null && event.connection_id != null && event.connectionId !== event.connection_id) return;
         const c = event.connectionId ?? event.connection_id, p = event.profile;
@@ -478,10 +549,7 @@ function connectHermes(host2, runtime, { now = Date.now, setTimeout: arm = globa
         }
         if (!token(event.session_id)) return;
         const accepted = runtime.ingest(event, { ...owner, observedLease: !active });
-        if (!active) {
-          const unsequencedFrame = event.seq == null && streaming.has(event.type) && (!event.type.startsWith("subagent.") || token(event.payload?.subagent_id) || token(event.payload?.child_session_id));
-          if (accepted || leases.has(ownerKey(owner)) && unsequencedFrame) renew(owner);
-        }
+        if (!active && accepted) renew(owner);
       });
       if (typeof off === "function") disposers.push(off);
     } catch {
@@ -2753,6 +2821,7 @@ function createRealmLibrary(storage, { decodeImage = browserDecodeImage } = {}) 
   if (!storage || typeof storage.get !== "function" || typeof storage.set !== "function") throw new TypeError("Realm library requires plugin-scoped synchronous storage");
   if (typeof decodeImage !== "function") throw new TypeError("decodeImage must be a function");
   let snapshot = Object.freeze([]), disposed = false, error = null, pending = 0;
+  let lastSaved;
   const listeners = /* @__PURE__ */ new Set();
   const active = () => {
     if (disposed) throw new Error("Realm library is disposed");
@@ -2793,7 +2862,10 @@ function createRealmLibrary(storage, { decodeImage = browserDecodeImage } = {}) 
     try {
       active();
       const saved = storage.get(REALM_STORAGE_KEY);
-      if (saved == null) return;
+      if (saved == null) {
+        lastSaved = null;
+        return;
+      }
       if (typeof saved !== "string" || saved.length > REALM_LIMITS.maxStorageBytes || bytes(saved) > REALM_LIMITS.maxStorageBytes) throw new Error("Saved realm storage size or format limit exceeded");
       const raw = JSON.parse(saved);
       if (!Array.isArray(raw) || raw.length > REALM_LIMITS.maxPackages) throw new Error("Saved realm count limit exceeded");
@@ -2811,6 +2883,7 @@ function createRealmLibrary(storage, { decodeImage = browserDecodeImage } = {}) 
         }
       }
       active();
+      if (next.length === raw.length) lastSaved = saved;
       if (next.length) publish(next);
     } catch (reason) {
       remember(reason);
@@ -2834,6 +2907,8 @@ function createRealmLibrary(storage, { decodeImage = browserDecodeImage } = {}) 
   function persist(next) {
     active();
     const serialized = checkBudget(next.map((r) => r.packageData));
+    if (lastSaved === void 0) throw new Error("Some saved realms did not load. Reload Pixel Worlds before editing the library.");
+    if ((storage.get(REALM_STORAGE_KEY) ?? null) !== lastSaved) throw new Error("Saved realms changed in another window. Reload Pixel Worlds to use the latest library.");
     const result = storage.set(REALM_STORAGE_KEY, serialized);
     if (result === false) throw new Error("Realm persistence failed");
     if (result && typeof result.then === "function") {
@@ -2842,6 +2917,7 @@ function createRealmLibrary(storage, { decodeImage = browserDecodeImage } = {}) 
       throw new Error("Realm storage must be synchronous");
     }
     if (storage.get(REALM_STORAGE_KEY) !== serialized) throw new Error("Realm persistence verification failed");
+    lastSaved = serialized;
     error = null;
     publish(next);
   }
@@ -2894,7 +2970,7 @@ function createRealmLibrary(storage, { decodeImage = browserDecodeImage } = {}) 
 var PRIORITY = { waiting: 0, error: 1, active: 2, queued: 3, unknown: 4, done: 5, idle: 6 };
 var attentionStatus = (agent) => ["waiting", "error"].includes(agent.attention) ? agent.attention : ["waiting", "error"].includes(agent.status) ? agent.status : null;
 function selectAgents(agents, { page = 0, pageSize = 12, query = "" } = {}) {
-  const filtered = agents.filter((a) => [a.name, a.profile, a.tool, a.activity, a.connectionId, a.sessionId, a.storedSessionId, a.subagentId].filter(Boolean).join(" ").toLowerCase().includes(query.toLowerCase())).slice().sort((a, b) => (PRIORITY[attentionStatus(a) || a.status] ?? 4) - (PRIORITY[attentionStatus(b) || b.status] ?? 4) || (a.slot ?? 0) - (b.slot ?? 0) || a.id.localeCompare(b.id));
+  const filtered = agents.filter((a) => [a.name, a.profile, a.tool, a.activity, a.connectionId, a.sessionId, a.runtimeSessionId, a.storedSessionId, a.subagentId].filter(Boolean).join(" ").toLowerCase().includes(query.toLowerCase())).slice().sort((a, b) => (PRIORITY[attentionStatus(a) || a.status] ?? 4) - (PRIORITY[attentionStatus(b) || b.status] ?? 4) || (a.slot ?? 0) - (b.slot ?? 0) || a.id.localeCompare(b.id));
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
   page = Math.max(0, Math.min(pages - 1, page));
   return { visible: filtered.slice(page * pageSize, (page + 1) * pageSize), filtered, page, pages, total: filtered.length };
@@ -2904,7 +2980,7 @@ function counts(agents) {
 }
 function sessionTarget(agent, routes = []) {
   if (!agent?.storedSessionId || !agent.connectionId || !agent.profile) return null;
-  const matches = routes.filter((r) => r.connectionId === agent.connectionId && (r.targetProfile || r.profile) === agent.profile);
+  const matches = routes.filter((r) => r?.connectionId === agent.connectionId && r.profile === agent.profile);
   if (matches.length !== 1) return null;
   return { id: agent.storedSessionId, options: { route: matches[0], keepAllProfilesScope: true } };
 }
@@ -3361,14 +3437,18 @@ function createShip({ rooms, storage = null } = {}) {
       return { room, time: visualTime, items, effects: { night: settings.night, pulse: clamp2((effects.pulse - visualTime) / effectLength.pulse), diagnostic: clamp2((effects.diagnostic - visualTime) / effectLength.diagnostic), door: rooms[room].portal.offscreen ? 0 : Math.max(doorState(p, room), clamp2((effects.lift - visualTime) / effectLength.lift)) }, counts: summarize(p).counts, total: p.records.size };
     },
     dispose() {
-      disposed = true;
+      if (disposed) return;
       listeners.clear();
       for (const p of Object.values(populations)) {
         p.records.clear();
         p.drivers.clear();
         p.queue = [];
         p.trip = null;
+        p.source = null;
       }
+      selectedIds.live = selectedIds.demo = null;
+      publish();
+      disposed = true;
     }
   };
 }
@@ -3703,11 +3783,16 @@ function RealmManager({ realmLibrary, realm, setTheme, openExternal }) {
     }
   }
   async function browse() {
+    setError(false);
+    setMessage("");
     try {
-      await openExternal("https://github.com/cygnostik/pd-pixel-worlds/blob/main/realms/README.md");
+      const opened = await openExternal("https://github.com/cygnostik/pd-pixel-worlds/blob/main/realms/README.md");
+      if (opened === false) throw new Error("Hermes declined the request.");
     } catch (e) {
-      setError(true);
-      setMessage(`Could not open realm gallery: ${e.message || e}`);
+      if (mounted.current) {
+        setError(true);
+        setMessage(`Could not open realm gallery. ${e?.message || e}`);
+      }
     }
   }
   return h2("section", { className: "pw-realm-manager", "aria-label": "Realm library" }, h2("div", { className: "pw-tools" }, h2(Action2, { className: "pw-primary", onClick: browse }, "Browse realms"), h2(Action2, { onClick: () => input.current?.click(), disabled: busy }, busy ? "Importing\u2026" : "Import realm"), realm && h2(Action2, { onClick: remove, disabled: busy, title: `Remove ${realm.title} from your imported library` }, "Remove selected realm"), h2("input", { ref: input, type: "file", accept: ".pwrealm.json,.json,application/json", hidden: true, "aria-label": "Import realm file", onChange: importFile })), h2("span", { className: "pw-caption" }, "Import a .pwrealm.json package. Duplicate IDs are rejected; remove a realm explicitly before replacing it."), message && h2("p", { role: error ? "alert" : "status", className: "pw-notice" }, message));
@@ -3729,7 +3814,7 @@ function PixelWorlds({ runtime, storage, host: host2, realmLibrary, preferences,
   });
   const root = useRef(null), wasDisplay = useRef(false);
   const [page, setPage] = useState2(0), [query, setQuery] = useState2("");
-  const [routes, setRoutes] = useState2([]), [notice, setNotice] = useState2(""), [opening, setOpening] = useState2(false);
+  const [routes, setRoutes] = useState2(null), [notice, setNotice] = useState2(""), [opening, setOpening] = useState2(false);
   const metrics = useRef(null);
   const systemReduced = useReducedMotion();
   const data = mode === "demo" ? demo : snapshot;
@@ -3749,7 +3834,10 @@ function PixelWorlds({ runtime, storage, host: host2, realmLibrary, preferences,
     return c;
   }, [agents]);
   const world = themes.find((t) => t.id === theme) || THEMES[0];
-  const target = selected ? sessionTarget(selected, routes) : null;
+  const routeConnection = mode === "live" && selected?.storedSessionId ? selected.connectionId : null;
+  const source = routeConnection && snapshot.connections.find((c) => c.id === routeConnection && c.profile === selected.profile);
+  const routeRevision = routeConnection ? JSON.stringify([routeConnection, selected.profile, source?.status, source?.replayEpoch]) : null;
+  const target = routeRevision && routes?.revision === routeRevision ? sessionTarget(selected, routes.rows) : null;
   const onSelect = useMemo(() => (value) => {
     const id = value && typeof value === "object" ? value.id : value;
     setSelected(id);
@@ -3759,17 +3847,22 @@ function PixelWorlds({ runtime, storage, host: host2, realmLibrary, preferences,
   const onMetrics = useMemo(() => (m) => {
     metrics.current = m;
   }, []);
-  const routeRevision = (snapshot.connections || []).map((c) => `${c.id || c.connectionId}:${c.status || c.state}`).join("|");
   useEffect(() => {
     let disposed = false;
-    Promise.resolve(host2.profileRoutes?.() || []).then((r) => {
-      if (!disposed) setRoutes(Array.isArray(r) ? r : []);
-    }).catch(() => {
-    });
+    setRoutes(null);
+    if (!routeConnection || typeof host2.profileRoutes !== "function") return;
+    async function resolveRoutes() {
+      try {
+        const rows = await host2.profileRoutes(routeConnection);
+        if (!disposed && Array.isArray(rows)) setRoutes({ revision: routeRevision, rows });
+      } catch {
+      }
+    }
+    resolveRoutes();
     return () => {
       disposed = true;
     };
-  }, [host2, routeRevision]);
+  }, [host2, routeConnection, routeRevision]);
   useEffect(() => {
     try {
       storage.set("displayMode", displayMode);

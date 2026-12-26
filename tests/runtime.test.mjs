@@ -166,6 +166,45 @@ test('snapshot is immutable and metadata-only, subscribers isolated, disposal id
   assert.equal(r.getSnapshot(),snap); assert.equal(notifications,1);
 });
 
+test('single-session updates reuse unchanged immutable rows without losing old replay guards', () => {
+  const r=setup();
+  for(let i=0;i<160;i++) emit(r,'message.complete',{status:'complete'},{session_id:`history-${i}`,seq:8});
+  const before=r.getSnapshot();
+  assert.equal(before.agents.length,160); assert.equal(before.events.length,120);
+  assert.equal(emit(r,'message.start',{},{session_id:'history-0',seq:7}),false);
+  assert.equal(emit(r,'message.start',{},{session_id:'history-0',seq:9}),true);
+  const after=r.getSnapshot();
+  assert.equal(before.agents[0].status,'done'); assert.equal(after.agents[0].status,'active');
+  assert.equal(after.agents[0].slot,before.agents[0].slot);
+  for(let i=1;i<160;i++) assert.equal(after.agents[i],before.agents[i]);
+  assert.equal(after.events[1],before.events[0]);
+  assert.equal(after.connections[0],before.connections[0]);
+  assert.ok([after.agents[0],after.events[0],after.connections[0]].every(Object.isFrozen));
+});
+
+test('unloaded runtime handles release roster and replay state without changing earlier snapshots', () => {
+  const r=setup();
+  emit(r,'tool.start',{name:'read_file',tool_id:'test'},{seq:4});
+  emit(r,'approval.request',{request_id:'pending'},{seq:5});
+  const old=r.getSnapshot();
+  let notifications=0;
+  r.subscribe(()=>notifications++);
+  r.destroy(); const empty=r.getSnapshot(); r.dispose();
+  assert.equal(empty.agents.length+empty.events.length+empty.connections.length,0);
+  assert.equal(old.agents[0].attention,'waiting');
+  assert.equal(emit(r,'message.start',{},{seq:6}),false);
+  assert.equal(r.getSnapshot(),empty); assert.equal(notifications,0);
+});
+
+test('an unchanged focus observation cannot swallow the next busy edge', () => {
+  const r=setup(),focus={...scope,sessionId:'focused',busy:false};
+  assert.ok(r.observeSession(focus));
+  const idle=r.getSnapshot();
+  assert.equal(r.observeSession(focus),false);
+  assert.equal(r.observeSession({...focus,busy:true,newTurn:true}),true);
+  assert.equal(main(r).status,'active'); assert.equal(idle.agents[0].status,'idle');
+});
+
 test('nested linkage survives sparse progress and completion payloads', () => {
   const r=setup(); emit(r,'subagent.start',{subagent_id:'nested',parent_id:'parent'});
   const parent=child(r).parentId;
@@ -199,4 +238,75 @@ test('busy false is not completion and a confirmed fresh busy edge starts the ne
   emit(r,'message.complete',{status:'complete'});
   r.observeSession({...scope,sessionId:'s1',busy:true}); assert.equal(main(r).status,'done');
   r.observeSession({...scope,sessionId:'s1',busy:true,newTurn:true}); assert.equal(main(r).status,'active');
+});
+
+test('a failed tool raises attention without ending the turn', () => {
+  const r=setup(); emit(r,'message.start');
+  emit(r,'tool.complete',{tool_id:'first',result:{success:false}});
+  assert.equal(main(r).status,'error');
+  assert.equal(emit(r,'tool.start',{name:'read_file',tool_id:'second'}),true);
+  assert.equal(main(r).tool,'read_file'); assert.equal(main(r).attention,'error');
+  emit(r,'approval.request'); assert.equal(main(r).status,'waiting');
+  emit(r,'error');
+  assert.equal(emit(r,'tool.start',{name:'terminal',tool_id:'late'}),false);
+  assert.equal(main(r).status,'error');
+});
+
+test('requests in a fresh turn cannot be cleared by an earlier tool', () => {
+  const r=setup(); emit(r,'tool.start',{name:'terminal',tool_id:'old'});
+  emit(r,'message.complete',{status:'complete'}); emit(r,'message.start');
+  emit(r,'approval.request',{request_id:'new'}); emit(r,'tool.complete',{tool_id:'old'});
+  assert.equal(main(r).status,'waiting');
+});
+
+test('joining a watched child in either order retains pending input, history and matching tool', () => {
+  for(const watchedFirst of [false,true]) {
+    const r=setup(),watch={...scope,sessionId:'watch',storedSessionId:'child-db'};
+    const childStart=()=>emit(r,'subagent.start',{subagent_id:'child',child_session_id:'child-db'});
+    if(watchedFirst) r.observeSession(watch); else childStart();
+    emit(r,'tool.start',{name:'clarify',tool_id:'question'},{session_id:'watch'});
+    if(watchedFirst) childStart(); else r.observeSession(watch);
+    assert.equal(r.getSnapshot().agents.length,2);
+    assert.equal(child(r).status,'waiting'); assert.equal(child(r).attention,'waiting');
+    assert.equal(child(r).runtimeSessionId,'watch');
+    assert.equal(r.getSnapshot().events.find(e=>e.type==='tool.start').agentId,child(r).id);
+    emit(r,'tool.complete',{tool_id:'question'},{session_id:'watch'});
+    assert.equal(child(r).status,'active');
+  }
+});
+
+test('late delegation metadata immediately joins a completed watch without reviving it', () => {
+  const r=setup();
+  r.observeSession({...scope,sessionId:'watch',storedSessionId:'child-db'});
+  emit(r,'message.complete',{status:'complete'},{session_id:'watch'});
+  const before=r.getSnapshot().events.length;
+  emit(r,'subagent.start',{subagent_id:'child',child_session_id:'child-db'});
+  assert.equal(child(r)?.status,'done'); assert.equal(child(r).verified,true);
+  assert.equal(child(r).parentId,main(r).id); assert.equal(r.getSnapshot().events.length,before);
+  assert.equal(r.getSnapshot().events[0].agentId,child(r).id);
+});
+
+test('a session replay gap invalidates only that stream and waits for fresh evidence', () => {
+  const r=setup();
+  emit(r,'approval.request',{request_id:'first'},{seq:12,replay_epoch:'a'});
+  emit(r,'message.start',{},{session_id:'other',seq:25,replay_epoch:'a'});
+  const before=r.getSnapshot().events.length;
+  assert.equal(emit(r,'session.replay_gap',{latest_seq:16,replay_epoch:'a'}),false);
+  assert.equal(main(r).status,'unknown');assert.equal(main(r).attention,'waiting');
+  assert.equal(r.getSnapshot().agents[1].status,'active');
+  assert.equal(r.getSnapshot().events.length,before);
+  assert.equal(emit(r,'message.start',{},{seq:15,replay_epoch:'a'}),false);
+  assert.equal(emit(r,'message.start',{},{seq:17,replay_epoch:'a'}),true);
+  assert.equal(main(r).status,'active');
+});
+
+test('a new session epoch accepts reused sequence and tool IDs without rolling back other streams', () => {
+  const r=setup(),tool={name:'read_file',tool_id:'reused'};
+  emit(r,'tool.start',tool,{seq:20,replay_epoch:'first'});
+  emit(r,'message.start',{},{session_id:'other',seq:25,replay_epoch:'first'});
+  assert.equal(emit(r,'tool.start',tool,{seq:1,replay_epoch:'second'}),true);
+  assert.equal(emit(r,'message.complete',{status:'complete'},{seq:21,replay_epoch:'first'}),false);
+  assert.equal(main(r).status,'active');
+  assert.equal(emit(r,'message.complete',{status:'complete'},{session_id:'other',seq:24,replay_epoch:'first'}),false);
+  assert.equal(r.getSnapshot().agents[1].status,'active');
 });

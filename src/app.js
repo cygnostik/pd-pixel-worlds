@@ -56,7 +56,13 @@ function RealmManager({realmLibrary,realm,setTheme,openExternal}){
   finally{if(mounted.current)setBusy(false);}
  }
  async function remove(){setBusy(true);setMessage('');setError(false);try{await realmLibrary.remove(realm.id);if(mounted.current){setTheme(THEMES[0].id);setMessage(`Removed ${realm.title} from this library.`);}}catch(e){if(mounted.current){setError(true);setMessage(`Could not remove realm: ${e.message||e}`);}}finally{if(mounted.current)setBusy(false);}}
- async function browse(){try{await openExternal('https://github.com/cygnostik/pd-pixel-worlds/blob/main/realms/README.md');}catch(e){setError(true);setMessage(`Could not open realm gallery: ${e.message||e}`);}}
+ async function browse(){
+  setError(false);setMessage('');
+  try{
+   const opened=await openExternal('https://github.com/cygnostik/pd-pixel-worlds/blob/main/realms/README.md');
+   if(opened===false)throw new Error('Hermes declined the request.');
+  }catch(e){if(mounted.current){setError(true);setMessage(`Could not open realm gallery. ${e?.message||e}`);}}
+ }
  return h('section',{className:'pw-realm-manager','aria-label':'Realm library'},h('div',{className:'pw-tools'},h(Action,{className:'pw-primary',onClick:browse},'Browse realms'),h(Action,{onClick:()=>input.current?.click(),disabled:busy},busy?'Importing…':'Import realm'),realm&&h(Action,{onClick:remove,disabled:busy,title:`Remove ${realm.title} from your imported library`},'Remove selected realm'),h('input',{ref:input,type:'file',accept:'.pwrealm.json,.json,application/json',hidden:true,'aria-label':'Import realm file',onChange:importFile})),h('span',{className:'pw-caption'},'Import a .pwrealm.json package. Duplicate IDs are rejected; remove a realm explicitly before replacing it.'),message&&h('p',{role:error?'alert':'status',className:'pw-notice'},message));
 }
 export function PixelWorlds({runtime,storage,host,realmLibrary,preferences,openExternal,ship}){
@@ -72,7 +78,7 @@ export function PixelWorlds({runtime,storage,host,realmLibrary,preferences,openE
  const root=useRef(null),wasDisplay=useRef(false);
 
  const [page,setPage]=useState(0),[query,setQuery]=useState('');
- const [routes,setRoutes]=useState([]),[notice,setNotice]=useState(''),[opening,setOpening]=useState(false);
+ const [routes,setRoutes]=useState(null),[notice,setNotice]=useState(''),[opening,setOpening]=useState(false);
  const metrics=useRef(null);
  const systemReduced=useReducedMotion();
  const data=mode==='demo'?demo:snapshot;
@@ -83,11 +89,27 @@ export function PixelWorlds({runtime,storage,host,realmLibrary,preferences,openE
  const selected=agents.find(a=>a.id===selectedId)||null;
  const nameCounts=useMemo(()=>{const c=new Map();for(const a of agents){const n=a.name||a.profile;c.set(n,(c.get(n)||0)+1);}return c;},[agents]);
  const world=themes.find(t=>t.id===theme)||THEMES[0];
- const target=selected?sessionTarget(selected,routes):null;
+ const routeConnection=mode==='live'&&selected?.storedSessionId?selected.connectionId:null;
+ const source=routeConnection&&snapshot.connections.find(c=>c.id===routeConnection&&c.profile===selected.profile);
+ const routeRevision=routeConnection?JSON.stringify([routeConnection,selected.profile,source?.status,source?.replayEpoch]):null;
+ const target=routeRevision&&routes?.revision===routeRevision?sessionTarget(selected,routes.rows):null;
  const onSelect=useMemo(()=>value=>{const id=value&&typeof value==='object'?value.id:value;setSelected(id);ship.select(id,mode);if(theme==='bridge'&&id)ship.locate(id,mode);},[ship,mode,theme]);
  const onMetrics=useMemo(()=>m=>{metrics.current=m;},[]);
- const routeRevision=(snapshot.connections||[]).map(c=>`${c.id||c.connectionId}:${c.status||c.state}`).join('|');
- useEffect(()=>{let disposed=false;Promise.resolve(host.profileRoutes?.()||[]).then(r=>{if(!disposed)setRoutes(Array.isArray(r)?r:[]);}).catch(()=>{});return()=>{disposed=true;};},[host,routeRevision]);
+ useEffect(()=>{
+  // Discovery without a connection refreshes the entire profile inventory.
+  // Only resolve routes for a selected live session with a durable ID.
+  let disposed=false;
+  setRoutes(null);
+  if(!routeConnection||typeof host.profileRoutes!=='function')return;
+  async function resolveRoutes(){
+   try{
+    const rows=await host.profileRoutes(routeConnection);
+    if(!disposed&&Array.isArray(rows))setRoutes({revision:routeRevision,rows});
+   }catch{/* Keep navigation unavailable when the owner cannot be resolved. */}
+  }
+  resolveRoutes();
+  return()=>{disposed=true;};
+ },[host,routeConnection,routeRevision]);
 
  useEffect(()=>{try{storage.set('displayMode',displayMode);}catch{/* Storage must never block the exit. */}},[displayMode,storage]);
  useEffect(()=>{

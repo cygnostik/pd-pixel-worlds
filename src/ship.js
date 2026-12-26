@@ -191,6 +191,12 @@ export function createShip({rooms,storage=null}={}){
    const items=[...p.records.values()].filter(r=>r.room===room).map(r=>({agent:r.agent,index:rooms[room].stations.indexOf(r.station),x:Math.round(r.x),y:Math.round(r.y),facing:r.facing,seated:r.seated,walking:r.walking,atStation:r.phase==='station',pose:r.walking?'walk':resting(r.agent)?'padd':r.agent.status==='active'?'work':'inspect',phase:r.phase,team:false}));
    return {room,time:visualTime,items,effects:{night:settings.night,pulse:clamp((effects.pulse-visualTime)/effectLength.pulse),diagnostic:clamp((effects.diagnostic-visualTime)/effectLength.diagnostic),door:rooms[room].portal.offscreen?0:Math.max(doorState(p,room),clamp((effects.lift-visualTime)/effectLength.lift))},counts:summarize(p).counts,total:p.records.size};
   },
-  dispose(){disposed=true;listeners.clear();for(const p of Object.values(populations)){p.records.clear();p.drivers.clear();p.queue=[];p.trip=null;}},
+  dispose(){
+   if(disposed)return;
+   listeners.clear();
+   for(const p of Object.values(populations)){p.records.clear();p.drivers.clear();p.queue=[];p.trip=null;p.source=null;}
+   selectedIds.live=selectedIds.demo=null;
+   publish();disposed=true;
+  },
  };
 }

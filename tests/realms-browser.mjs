@@ -16,6 +16,14 @@ try {
  await page.getByRole('button',{name:'Browse realms',exact:true}).click();
  assert.equal(await page.evaluate(()=>window.__previewExternal),'https://github.com/cygnostik/pd-pixel-worlds/blob/main/realms/README.md');
  check('Browse realms uses captured native openExternal, not network navigation');
+ await page.evaluate(()=>{window.__previewExternalResult=false;});
+ await page.getByRole('button',{name:'Browse realms',exact:true}).click();
+ const refused=page.getByRole('alert').filter({hasText:'Could not open realm gallery'});
+ await refused.waitFor({timeout:1500});
+ await page.evaluate(()=>{window.__previewExternalResult=true;});
+ await page.getByRole('button',{name:'Browse realms',exact:true}).click();
+ await refused.waitFor({state:'hidden',timeout:1500});
+ check('A declined native gallery request shows an error and a successful retry clears it');
  const packageFiles=await Promise.all((await readdir(new URL('../realms/',import.meta.url))).filter(name=>name.endsWith('.pwrealm.json')).map(async name=>{const path=new URL(`../realms/${name}`,import.meta.url);return {path,manifest:JSON.parse(await readFile(path,'utf8'))};}));
  for(const id of ['pd-office-space','pd-kitten-cafe','pd-tng-bridge']){
   const file=packageFiles.find(f=>f.manifest.id===id);assert.ok(file,`Real starter package missing: ${id}`);

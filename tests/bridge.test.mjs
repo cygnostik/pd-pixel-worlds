@@ -248,3 +248,55 @@ test('gateway epoch reset fences in-flight metadata and remains housekeeping', a
   pending[0]({profiles:[{name:'default',display_name:'stale'}]}); pending[1]({profiles:[{name:'default',display_name:'fresh'}]}); await settle();
   assert.equal(r.getSnapshot().agents[0].name,'fresh'); assert.equal(r.getSnapshot().events.length,0); off();
 });
+
+test('tile focus never re-homes the gateway or its untagged events', async () => {
+  const f=fixture(),time=clock(),r=createRuntime();
+  f.state.gatewayProfile=atom('default');
+  const off=connectHermes(f.host,r,time); await settle();
+  f.emit({type:'message.start',session_id:'s1'});
+  f.state.profile.set('research');
+  f.state.focusedSessionOwner.set({connectionId:'local',profile:'research'});
+  f.state.focusedSessionId.set('tile'); f.state.focusedStoredSessionId.set('tile-db');
+  await settle(); f.state.busy.set(true); await settle();
+  assert.equal(agentFor(r,'local').status,'active');
+  assert.equal(agentFor(r,'local','research').status,'unknown');
+  assert.equal(f.calls.length,1);
+  f.emit({type:'tool.start',session_id:'s1',payload:{name:'read_file'}});
+  assert.equal(agentFor(r,'local').tool,'read_file');
+  assert.equal(r.getSnapshot().agents.length,2);
+  f.emit({type:'message.start',session_id:'tile',connectionId:'local',profile:'research'});
+  time.advance(45_000); assert.equal(agentFor(r,'local','research').status,'unknown');
+  f.state.gatewayProfile.set('research');
+  assert.equal(agentFor(r,'local').status,'unknown'); await settle();
+  assert.equal(f.calls.length,2); off(); assert.equal(f.state.gatewayProfile.count(),0);
+});
+
+test('a focused draft cannot inherit a primary runtime ID but legacy hosts still work', async () => {
+  for(const legacy of [false,true]) {
+    const f=fixture(),r=createRuntime();
+    f.state.activeSessionId=atom('primary'); f.state.focusedSessionId.set(null);
+    if(legacy) delete f.state.focusedSessionId;
+    const off=connectHermes(f.host,r); await settle();
+    assert.deepEqual(r.getSnapshot().agents.map(a=>a.sessionId),legacy?['primary']:[]); off();
+  }
+});
+
+test('reconnect replay cannot create or prolong passive activity or resume stale socket work', async () => {
+  const f=fixture(),time=clock(),r=createRuntime(),off=connectHermes(f.host,r,time); await settle();
+  f.emit(foreign({replayed:true,seq:1})); assert.equal(agentFor(r),undefined);
+  f.emit(foreign({seq:2})); time.advance(40_000);
+  f.emit(foreign({replayed:true,type:'message.delta'})); time.advance(5_000);
+  assert.equal(agentFor(r).status,'unknown'); assert.equal(time.count(),0);
+  f.emit({type:'message.start',session_id:'s1'}); f.state.gateway.set('closed'); await settle();
+  f.state.gateway.set('open'); await settle();
+  f.emit({type:'message.start',session_id:'s1',replayed:true,seq:55});
+  assert.equal(agentFor(r,'local').status,'unknown'); off();
+});
+
+test('rejected terminal stream frames cannot keep another session on a source live', async () => {
+  const f=fixture(),time=clock(),r=createRuntime(),off=connectHermes(f.host,r,time); await settle();
+  f.emit(foreign()); f.emit(foreign({type:'message.complete',session_id:'ended',payload:{status:'complete'}}));
+  time.advance(40_000);
+  for(let i=0;i<2;i++) f.emit(foreign({type:'message.delta',session_id:'ended'}));
+  time.advance(5_000); assert.equal(agentFor(r).status,'unknown'); off();
+});

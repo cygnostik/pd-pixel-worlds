@@ -52,16 +52,17 @@ node scripts/install.mjs --hermes-home /path/to/hermes-profile
 ```
 
 The `--hermes-home` argument wins over the `HERMES_HOME` environment variable;
-otherwise the installer uses `~/.hermes`. It writes only its own plugin directory
-and backup location. It rejects a symlinked plugin destination rather than writing
-through it. No dependencies are needed to run the installer, only Node.js 22+.
+otherwise the installer uses `~/.hermes`. It copies the bundle to a temporary
+folder under the profile and verifies the copy before moving it into
+`desktop-plugins`. It rejects a symlinked plugin destination. The installer
+requires only Node.js 22+.
 
 ## Updates and rollback
 
 For a catalog installation, use `hermes plugins update pixel-worlds` when the
 reviewed update is available. For a standalone installation, run the installer
 from the new version. Existing files move to
-`<HERMES_HOME>/plugin-backups/pixel-worlds-<timestamp>-<process>` before replacement.
+`<HERMES_HOME>/plugin-backups/pixel-worlds-<timestamp>-<uuid>` before replacement.
 The output gives the exact backup path. No-op installs do not create a backup.
 
 To roll back, disable Pixel Worlds, move its current directory aside, and restore

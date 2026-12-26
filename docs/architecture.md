@@ -21,18 +21,23 @@ observations into the same runtime without changing the realms.
 ## What is observed
 
 The active route's open socket and public activity events feed the runtime.
+On Desktop, `gatewayProfile` identifies the socket's profile. A focused tile
+can belong to a different profile, and a focused draft has no runtime ID.
 Explicit source/profile/session-tagged foreign events can establish a passive
 45-second observation lease. A lease means **observed event stream**, not verified
 socket health. Leases apply to the source/profile stream, not per-agent heartbeats.
 
-Unknown events and housekeeping cannot create agents or renew those leases.
-Disconnect and route changes invalidate supported work claims. Reconnect alone
-never restores work. Waiting/error attention is sticky; dismissing a reminder is
-local and cannot approve a request or change execution.
+Unknown events, replayed frames and housekeeping cannot create agents or renew
+those leases. Disconnect and route changes invalidate supported work claims.
+A replay gap marks the affected session unverified until fresh evidence arrives.
+A tool failure raises a reminder while later tools can continue the turn.
+Waiting and error reminders persist until dismissed locally. Dismissal cannot
+approve a request or change execution.
 
-The adapter requests profile/session metadata on the already-active route and
-uses supported source metadata. It does not enumerate and activate dormant
-backends, run tools or open a separate network connection.
+The adapter requests profile names on the already-active route. Selecting a
+live agent with a durable session ID enables route discovery for that connection.
+Navigation requires one matching Desktop profile and connection ID. Several
+Desktop profiles may share the same backend profile alias.
 
 The public event stream does not guarantee push coverage of every modern approval
 or clarification prompt. Pixel Worlds is not the authoritative approval inbox;
@@ -50,6 +55,21 @@ visual preferences use plugin-scoped storage.
 
 The plugin makes no telemetry uploads. Rendering a local scene does not send
 content to an image service. The standalone browser preview uses only fixtures.
+
+### Roster lifetime
+
+Both views share one roster for the lifetime of the plugin registration.
+Completed and unverified sessions keep their slots, names, relationships and
+reminders. A 45-second lease expiry changes the evidence for a source and
+leaves its roster searchable. Paging and filtering only change the view.
+
+Memory therefore grows with distinct agents, owners and observed session IDs.
+There is no fixed roster limit. The runtime shares immutable rows across
+updates, keeps one sequence cursor per tracked stream, and replaces profile
+labels when it refreshes a source. The default history holds 120 events and
+the tool replay cache holds up to 4,096 identifiers. Unloading the plugin
+clears both rosters, including the ship's references, and releases runtime
+metadata and replay caches. A new registration starts with an empty roster.
 
 ## Renderer constraints
 

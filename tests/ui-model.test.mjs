@@ -33,3 +33,15 @@ test('navigation needs durable exact owner, never a guessed runtime id', () => {
   assert.deepEqual(sessionTarget({storedSessionId:'durable',profile:'a',connectionId:'local'},[{connectionId:'local',profile:'a',targetProfile:'a',mode:'local'}]),{id:'durable',options:{route:{connectionId:'local',profile:'a',targetProfile:'a',mode:'local'},keepAllProfilesScope:true}});
   assert.equal(sessionTarget({storedSessionId:'x',profile:'a',connectionId:'remote'},[]),null);
 });
+test('watched agents are searchable by their native runtime session identifier', () => {
+  const agents=[{id:'worker',sessionId:'parent',runtimeSessionId:'watch-native'}];
+  assert.deepEqual(selectAgents(agents,{query:'watch-native'}).visible,agents);
+});
+test('navigation uses the Desktop profile and never substitutes a backend alias', () => {
+  const agent={storedSessionId:'s',connectionId:'remote',profile:'default'};
+  const exact={connectionId:'remote',mode:'remote',profile:'default',targetProfile:'remote-agent'};
+  const alias={connectionId:'remote',mode:'remote',profile:'other',targetProfile:'default'};
+  assert.equal(sessionTarget(agent,[alias]),null);
+  assert.equal(sessionTarget(agent,[null,exact,alias])?.options.route,exact);
+  assert.equal(sessionTarget(agent,[exact,{...exact,targetProfile:'other'}]),null);
+});

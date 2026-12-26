@@ -18,8 +18,11 @@ with the [downloadable collection](../realms/README.md) and the
 5. Add a demonstration screenshot and [submit your realm](https://github.com/cygnostik/pd-pixel-worlds/issues/new?template=realm-submission.yml).
 
 No plugin rebuild is needed. Packages persist through Hermes's plugin storage.
-Duplicate IDs are rejected: use **Remove realm** before importing a replacement.
+Use **Remove selected realm** before importing a replacement with the same ID.
 The importer cannot remove or overwrite built-in scenes.
+If another window changed the saved library or a package failed to load,
+Pixel Worlds preserves the saved copy and pauses edits. Reload Pixel Worlds
+to read the latest library before trying again.
 
 ## Package format: `pwrealm`, version 1
 

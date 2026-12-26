@@ -143,6 +143,9 @@ export function createRealmLibrary(storage,{decodeImage=browserDecodeImage}={}){
  if(!storage||typeof storage.get!=='function'||typeof storage.set!=='function')throw new TypeError('Realm library requires plugin-scoped synchronous storage');
  if(typeof decodeImage!=='function')throw new TypeError('decodeImage must be a function');
  let snapshot=Object.freeze([]),disposed=false,error=null,pending=0;
+ // Undefined until the entire library has loaded. A partial snapshot is
+ // useful for viewing, but must never overwrite an unreadable saved package.
+ let lastSaved;
  const listeners=new Set();
  const active=()=>{if(disposed)throw new Error('Realm library is disposed');};
  const publish=next=>{snapshot=Object.freeze(next);for(const listener of listeners){try{listener();}catch{/* Observers cannot undo a persisted import. */}}};
@@ -158,12 +161,13 @@ export function createRealmLibrary(storage,{decodeImage=browserDecodeImage}={}){
  }
  const ready=Promise.resolve().then(async()=>{
   try{
-   active();const saved=storage.get(REALM_STORAGE_KEY);if(saved==null)return;
+   active();const saved=storage.get(REALM_STORAGE_KEY);if(saved==null){lastSaved=null;return;}
    if(typeof saved!=='string'||saved.length>REALM_LIMITS.maxStorageBytes||bytes(saved)>REALM_LIMITS.maxStorageBytes)throw new Error('Saved realm storage size or format limit exceeded');
    const raw=JSON.parse(saved);if(!Array.isArray(raw)||raw.length>REALM_LIMITS.maxPackages)throw new Error('Saved realm count limit exceeded');
    const next=[];
    for(const value of raw){try{active();const p=validateRealmPackage(value);if(next.some(r=>r.packageData.id===p.id))throw new Error('Duplicate saved realm');checkBudget([...next.map(r=>r.packageData),p]);next.push(await descriptor(p));}catch(reason){remember(reason);if(disposed)return;}}
-   active();if(next.length)publish(next);
+   active();if(next.length===raw.length)lastSaved=saved;
+   if(next.length)publish(next);
   }catch(reason){remember(reason);}
  });
  let queue=ready;
@@ -176,12 +180,14 @@ export function createRealmLibrary(storage,{decodeImage=browserDecodeImage}={}){
  }
  function persist(next){
   active();const serialized=checkBudget(next.map(r=>r.packageData));
+  if(lastSaved===undefined)throw new Error('Some saved realms did not load. Reload Pixel Worlds before editing the library.');
+  if((storage.get(REALM_STORAGE_KEY)??null)!==lastSaved)throw new Error('Saved realms changed in another window. Reload Pixel Worlds to use the latest library.');
   const result=storage.set(REALM_STORAGE_KEY,serialized);
   if(result===false)throw new Error('Realm persistence failed');
   if(result&&typeof result.then==='function'){result.catch?.(()=>{});throw new Error('Realm storage must be synchronous');}
   // Read back the exact key before making the imported scene visible.
   if(storage.get(REALM_STORAGE_KEY)!==serialized)throw new Error('Realm persistence verification failed');
-  error=null;publish(next);
+  lastSaved=serialized;error=null;publish(next);
  }
  return {
   getSnapshot:()=>snapshot,

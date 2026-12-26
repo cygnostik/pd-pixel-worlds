@@ -62,3 +62,33 @@ test('serialized imports enforce count and disposal blocks in-flight persistence
  const s=storage(),l=createRealmLibrary(s,{decodeImage});await Promise.all(Array.from({length:8},(_,i)=>l.importText(fixture(`realm-${i}`))));await assert.rejects(l.importText(fixture('ninth')),/limit/i);assert.equal(l.getSnapshot().length,8);l.dispose();await assert.rejects(l.importText(fixture()),/disposed/i);
  let release;const pending=createRealmLibrary(storage(),{decodeImage:()=>new Promise(resolve=>release=resolve)});const op=pending.importText(fixture());await new Promise(resolve=>setImmediate(resolve));pending.dispose();release(await decodeImage(''));await assert.rejects(op,/disposed/i);assert.deepEqual(pending.getSnapshot(),[]);
 });
+
+test('a stale window cannot erase packages saved by another library',async()=>{
+ const s=storage(),first=createRealmLibrary(s,{decodeImage}),second=createRealmLibrary(s,{decodeImage});
+ await Promise.all([first.ready,second.ready]);
+ await first.importText(fixture('first-realm'));
+ const saved=s.get(REALM_STORAGE_KEY);
+ await assert.rejects(second.importText(fixture('second-realm')),/reload/i);
+ assert.equal(s.get(REALM_STORAGE_KEY),saved);
+ assert.equal(second.getSnapshot().length,0);
+ first.dispose();second.dispose();
+});
+
+test('a failed or incomplete restore cannot silently replace existing packages',async()=>{
+ for(const readFailure of [true,false]){
+  const s=storage(),saved=JSON.stringify([fixture('one'),fixture('two')]);
+  s.set(REALM_STORAGE_KEY,saved);
+  const original=s.get;
+  if(readFailure)s.get=()=>{throw Error('Storage unavailable');};
+  let count=0;
+  const lib=createRealmLibrary(s,{decodeImage:async src=>{
+   if(++count===2&&!readFailure)throw Error('Decode unavailable');
+   return decodeImage(src);
+  }});
+  await lib.ready; s.get=original;
+  assert.ok(lib.error);
+  await assert.rejects(lib.importText(fixture('three')),/reload/i);
+  if(!readFailure)await assert.rejects(lib.remove('import:one'),/reload/i);
+  assert.equal(s.get(REALM_STORAGE_KEY),saved);lib.dispose();
+ }
+});
